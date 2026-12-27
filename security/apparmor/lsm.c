@@ -736,6 +736,113 @@ static int apparmor_task_kill(struct task_struct *target, struct siginfo *info,
 	return error;
 }
 
+#ifdef CONFIG_SECURITY_NETWORK
+struct aa_sk_ctx {
+	struct aa_label *label;
+	struct aa_label *peer;
+};
+
+static int apparmor_sk_alloc_security(struct sock *sk, int family,
+				      gfp_t flags)
+{
+	struct aa_sk_ctx *ctx;
+
+	ctx = kzalloc(sizeof(*ctx), flags);
+	if (!ctx)
+		return -ENOMEM;
+
+	if (in_interrupt())
+		ctx->label = aa_get_label(ns_unconfined(root_ns));
+	else
+		ctx->label = aa_get_current_label();
+	ctx->peer = NULL;
+	sk->sk_security = ctx;
+
+	return 0;
+}
+
+static void apparmor_sk_free_security(struct sock *sk)
+{
+	struct aa_sk_ctx *ctx = sk->sk_security;
+
+	if (!ctx)
+		return;
+	sk->sk_security = NULL;
+	aa_put_label(ctx->label);
+	aa_put_label(ctx->peer);
+	kfree(ctx);
+}
+
+static void apparmor_sk_clone_security(const struct sock *sk,
+				       struct sock *newsk)
+{
+	struct aa_sk_ctx *ctx = sk->sk_security;
+	struct aa_sk_ctx *new = newsk->sk_security;
+
+	if (!ctx || !new)
+		return;
+	if (new->label)
+		aa_put_label(new->label);
+	new->label = aa_get_label(ctx->label);
+	if (new->peer)
+		aa_put_label(new->peer);
+	new->peer = aa_get_label(ctx->peer);
+}
+
+static int apparmor_unix_stream_connect(struct sock *sock, struct sock *other,
+					struct sock *newsk)
+{
+	struct aa_sk_ctx *sk_ctx = sock->sk_security;
+	struct aa_sk_ctx *other_ctx = other->sk_security;
+	struct aa_sk_ctx *new_ctx = newsk->sk_security;
+
+	if (sk_ctx && other_ctx && new_ctx) {
+		aa_put_label(new_ctx->peer);
+		new_ctx->peer = aa_get_label(sk_ctx->label);
+		aa_put_label(sk_ctx->peer);
+		sk_ctx->peer = aa_get_label(other_ctx->label);
+	}
+	return 0;
+}
+
+static int apparmor_socket_getpeersec_stream(struct socket *sock,
+					     char __user *optval,
+					     int __user *optlen,
+					     unsigned int len)
+{
+	struct aa_sk_ctx *ctx = sock->sk ? sock->sk->sk_security : NULL;
+	struct aa_label *label;
+	char *name = NULL;
+	int slen, error = 0;
+
+	if (!ctx || !ctx->peer)
+		return -ENOPROTOOPT;
+
+	label = begin_current_label_crit_section();
+	slen = aa_label_asxprint(&name, labels_ns(label), ctx->peer,
+				 FLAG_SHOW_MODE | FLAG_VIEW_SUBNS |
+				 FLAG_HIDDEN_UNCONFINED, GFP_KERNEL);
+	end_current_label_crit_section(label);
+	if (slen < 0)
+		return -ENOMEM;
+
+	/* Include trailing NUL for userspace SO_PEERSEC consumers */
+	slen += 1;
+	if (slen > len) {
+		error = -ERANGE;
+	} else if (copy_to_user(optval, name, slen)) {
+		error = -EFAULT;
+		goto out;
+	}
+
+	if (put_user(slen, optlen))
+		error = -EFAULT;
+out:
+	kfree(name);
+	return error;
+}
+#endif /* CONFIG_SECURITY_NETWORK */
+
 static struct security_hook_list apparmor_hooks[] __lsm_ro_after_init = {
 	LSM_HOOK_INIT(ptrace_access_check, apparmor_ptrace_access_check),
 	LSM_HOOK_INIT(ptrace_traceme, apparmor_ptrace_traceme),
@@ -781,6 +888,13 @@ static struct security_hook_list apparmor_hooks[] __lsm_ro_after_init = {
 
 	LSM_HOOK_INIT(task_setrlimit, apparmor_task_setrlimit),
 	LSM_HOOK_INIT(task_kill, apparmor_task_kill),
+#ifdef CONFIG_SECURITY_NETWORK
+	LSM_HOOK_INIT(sk_alloc_security, apparmor_sk_alloc_security),
+	LSM_HOOK_INIT(sk_free_security, apparmor_sk_free_security),
+	LSM_HOOK_INIT(sk_clone_security, apparmor_sk_clone_security),
+	LSM_HOOK_INIT(unix_stream_connect, apparmor_unix_stream_connect),
+	LSM_HOOK_INIT(socket_getpeersec_stream, apparmor_socket_getpeersec_stream),
+#endif
 };
 
 /*
